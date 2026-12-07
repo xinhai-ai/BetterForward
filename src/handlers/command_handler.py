@@ -138,7 +138,9 @@ class CommandHandler:
             if getattr(message.chat, "type", None) == "private":
                 with sqlite3.connect(self.db_path) as db:
                     if is_user_blocked(db, message.from_user.id):
-                        self.bot.send_message(message.chat.id, blocked_user_notice(self.cache))
+                        notice = blocked_user_notice(self.cache)
+                        if notice is not None:
+                            self.bot.send_message(message.chat.id, notice)
                         return
                 payload = parse_start_payload(message.text)
                 if payload and payload.startswith("tg_"):
@@ -161,7 +163,9 @@ class CommandHandler:
         with self.captcha_manager.user_lock(user_id):
             with sqlite3.connect(self.db_path) as db:
                 if is_user_blocked(db, user_id):
-                    self.bot.send_message(user_id, blocked_user_notice(self.cache))
+                    notice = blocked_user_notice(self.cache)
+                    if notice is not None:
+                        self.bot.send_message(user_id, notice)
                     return
                 pending = self.captcha_manager.get_pending(user_id)
                 expected = self.cache.get(f"tguard_token_{user_id}")

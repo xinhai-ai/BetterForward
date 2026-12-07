@@ -296,12 +296,14 @@ class MessageHandler:
         logger.info(_("Message from blocked user {} rejected ({:.2f}ms)").format(
             message.from_user.id, processing_time))
 
-        try:
-            self.bot.send_message(message.chat.id, blocked_user_notice(self.cache))
-            logger.info(_("Sent auto-reply to blocked user {}").format(message.from_user.id))
-        except Exception as e:
-            logger.error(_("Failed to send auto-reply to blocked user {}: {}").format(
-                message.from_user.id, str(e)))
+        notice = blocked_user_notice(self.cache)
+        if notice is not None:
+            try:
+                self.bot.send_message(message.chat.id, notice)
+                logger.info(_("Sent auto-reply to blocked user {}").format(message.from_user.id))
+            except Exception as e:
+                logger.error(_("Failed to send auto-reply to blocked user {}: {}").format(
+                    message.from_user.id, str(e)))
         return True
 
     def _check_captcha(self, message: Message, cursor, db) -> bool:
@@ -336,10 +338,8 @@ class MessageHandler:
                                       reply_to_message_id=message.message_id)
                 return False
             if pending_type == "tguard":
-                if self.captcha_manager.check_tguard_verification_status(user_id, db):
-                    logger.info(
-                        _("User {} completed TGuard verification (checked on message)").format(user_id))
-                    return True
+                # Require explicit return link (/start tg_<token>) or "Check verification" button;
+                # sending regular messages must not implicitly complete TGuard verification.
                 self._remember_pending_message(message)
                 logger.info(_("User {} verification still pending").format(user_id))
                 self.bot.send_message(message.chat.id,
@@ -354,16 +354,7 @@ class MessageHandler:
                 return False
 
         if self.cache.get(f"tguard_token_{user_id}") and not pending:
-            if self.captcha_manager.check_tguard_verification_status(user_id, db):
-                logger.info(
-                    _("User {} completed TGuard verification (checked on message)").format(user_id))
-            else:
-                self._remember_pending_message(message)
-                logger.info(_("User {} verification still pending").format(user_id))
-                self.bot.send_message(message.chat.id,
-                                      _("⚠️ Your message was not sent. Please complete verification first."),
-                                      reply_to_message_id=message.message_id)
-                return False
+            self.captcha_manager.clear_pending(user_id)
 
         if not self.captcha_manager.is_user_verified(user_id, db):
             logger.info(_("User {} is not verified").format(user_id))

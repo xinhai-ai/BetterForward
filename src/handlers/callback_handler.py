@@ -140,8 +140,11 @@ class CallbackHandler:
             if not is_user_blocked(db, user_id):
                 return False
         self.captcha_manager.clear_pending(user_id)
-        self.bot.answer_callback_query(
-            call.id, blocked_user_notice(self.captcha_manager.cache), show_alert=True)
+        notice = blocked_user_notice(self.captcha_manager.cache)
+        if notice is not None:
+            self.bot.answer_callback_query(call.id, notice, show_alert=True)
+        else:
+            self.bot.answer_callback_query(call.id)
         return True
 
     def _handle_admin_callback(self, call: types.CallbackQuery, action: str, data: dict):

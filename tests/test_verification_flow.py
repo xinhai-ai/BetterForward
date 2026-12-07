@@ -146,31 +146,85 @@ def test_invalid_confirmation_cannot_query_or_replay(flow, reason):
     flow.bot.copy_message.assert_not_called()
 
 
-def test_new_business_message_is_not_swallowed_on_fallback(flow):
+def test_message_during_pending_tguard_does_not_auto_verify(flow):
     start_tguard(flow)
+    # Even if TGuard API already marked completed=True, sending a regular message
+    # must NOT implicitly complete verification; user must return or tap Check verification.
     flow.handler.handle_message(make_message(message_id=2, text="another question"))
-    assert flow.bot.copy_message.call_args.kwargs["message_id"] == 1
-    assert any(c.kwargs.get("text") == "another question" for c in flow.bot.send_message.call_args_list)
+    assert not flow.captcha.is_user_verified(USER_ID, flow.db)
+    flow.client.get.assert_not_called()
+    flow.bot.copy_message.assert_not_called()
+
+    # Explicitly returning with /start tg_<token> verifies and replays both buffered messages.
+    flow.command.confirm_tguard(USER_ID, "owned-token")
+    assert flow.captcha.is_user_verified(USER_ID, flow.db)
+    assert [c.kwargs["message_id"] for c in flow.bot.copy_message.call_args_list] == [1, 2]
 
 
-def test_pending_status_throttled_and_token_reused(flow):
+def test_pending_status_not_polled_on_message_and_token_reused(flow):
     start_tguard(flow)
     flow.client.get.return_value.json.return_value = {"completed": False}
     for n in range(2, 8):
         flow.handler.handle_message(make_message(message_id=n))
-    assert flow.client.get.call_count == 1
+    assert flow.client.get.call_count == 0
     assert flow.client.post.call_count == 1
     assert len(flow.captcha.take_messages(USER_ID)) == 5
+
+
+def test_silent_blocked_user_receives_no_reply(flow, monkeypatch):
+    monkeypatch.setenv("SILENT_BLOCKED_USERS", "true")
+    flow.db.execute("INSERT INTO blocked_users (user_id) VALUES (?)", (USER_ID,))
+    flow.db.commit()
+    flow.handler.handle_message(make_message(message_id=1, text="spam"))
+    flow.command.help_command(make_message(text="/start"), MagicMock())
+    flow.command.confirm_tguard(USER_ID, "owned-token")
+    flow.bot.send_message.assert_not_called()
 
 
 def test_server_expiry_and_failed_create_rate_limit(flow):
     flow.client.post.return_value.json.return_value["expires_at"] = "2027-01-15T08:01:00+00:00"
     flow.captcha.generate_captcha(USER_ID, "tguard")
-    assert flow.captcha.get_pending(USER_ID)["expires_at"] == flow.now[0] + 60
+    # Server returned 60s expiry, capped by the default 30s TGuard timeout threshold.
+    assert flow.captcha.get_pending(USER_ID)["expires_at"] == flow.now[0] + 30
     flow.captcha.clear_pending(USER_ID)
     with pytest.raises(ValueError):
         flow.captcha.generate_captcha(USER_ID, "tguard")
     assert flow.client.post.call_count == 1
+
+
+def test_tguard_must_complete_within_30_seconds(flow):
+    start_tguard(flow)
+    # Within 30s -> succeeds
+    flow.now[0] += 29
+    flow.command.confirm_tguard(USER_ID, "owned-token")
+    assert flow.captcha.is_user_verified(USER_ID, flow.db)
+    flow.bot.copy_message.assert_called_once()
+
+
+@pytest.mark.parametrize("elapsed", [30, 31, 45])
+def test_tguard_fails_when_exceeding_30_seconds(flow, elapsed):
+    start_tguard(flow)
+    flow.now[0] += elapsed
+    flow.command.confirm_tguard(USER_ID, "owned-token")
+    assert not flow.captcha.is_user_verified(USER_ID, flow.db)
+    flow.client.get.assert_not_called()
+    flow.bot.copy_message.assert_not_called()
+
+
+def test_tguard_timeout_also_rejects_message_check_after_30_seconds(flow):
+    start_tguard(flow)
+    flow.now[0] += 31
+    flow.handler.handle_message(make_message(message_id=2, text="late spam"))
+    assert not flow.captcha.is_user_verified(USER_ID, flow.db)
+    flow.client.get.assert_not_called()
+    flow.bot.copy_message.assert_not_called()
+
+
+def test_tguard_respects_shorter_server_expiry_and_env_override(flow, monkeypatch):
+    monkeypatch.setenv("TGUARD_TIMEOUT_SECONDS", "45")
+    flow.client.post.return_value.json.return_value["expires_at"] = "2027-01-15T08:00:20+00:00"
+    flow.captcha.generate_captcha(USER_ID, "tguard")
+    assert flow.captcha.get_pending(USER_ID)["expires_at"] == flow.now[0] + 20
 
 
 @pytest.mark.parametrize("status_code", [200, 404])

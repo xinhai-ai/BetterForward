@@ -119,7 +119,8 @@ def test_expired_user_reverifies_with_each_method(env, method, monkeypatch):
     elif method == "emoji":
         click(env, "verify_emoji", i=pending["answer"])
     else:
-        assert check_message(env)
+        assert not check_message(env)
+        assert env.captcha.check_tguard_verification_status(USER_ID, env.db)
         assert client.post.call_count == 1
     assert env.captcha.get_pending(USER_ID) is None
     assert check_message(env)

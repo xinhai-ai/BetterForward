@@ -1,6 +1,7 @@
 """Helper functions for BetterForward."""
 
 import html
+import os
 import re
 
 from telebot.formatting import apply_html_entities
@@ -18,11 +19,16 @@ def is_user_blocked(cursor, user_id: int) -> bool:
     ).fetchone() is not None
 
 
-def blocked_user_notice(cache) -> str:
+def blocked_user_notice(cache) -> str | None:
     """Message shown when a banned user contacts the bot.
 
+    Returns None when silent shadowban mode is enabled via SILENT_BLOCKED_USERS
+    or setting_blocked_user_silent='enable'.
     A configured blocked-user auto-reply overrides the default notice.
     """
+    silent_env = os.getenv("SILENT_BLOCKED_USERS", "").strip().lower() in ("1", "true", "yes")
+    if silent_env or cache.get("setting_blocked_user_silent") == "enable":
+        return None
     if cache.get("setting_blocked_user_reply_enabled") == "enable":
         reply = cache.get("setting_blocked_user_reply_message")
         if reply:
