@@ -1,0 +1,567 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>Verification</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: var(--tg-theme-bg-color, #ffffff);
+      --card-bg: var(--tg-theme-secondary-bg-color, #f4f5f7);
+      --surface: #ffffff;
+      --border: rgba(0, 0, 0, 0.1);
+      --text: var(--tg-theme-text-color, #1a1a1a);
+      --hint: var(--tg-theme-hint-color, #6b7280);
+      --btn: var(--tg-theme-button-color, #2481cc);
+      --btn-text: var(--tg-theme-button-text-color, #ffffff);
+      --ok: #16a34a;
+      --err: #dc2626;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--tg-theme-bg-color, #18181b);
+        --card-bg: var(--tg-theme-secondary-bg-color, #27272a);
+        --surface: #1f1f23;
+        --border: rgba(255, 255, 255, 0.14);
+        --text: var(--tg-theme-text-color, #f4f4f5);
+        --hint: var(--tg-theme-hint-color, #a1a1aa);
+      }
+    }
+    html[data-theme="dark"] {
+      --surface: #1f1f23;
+      --border: rgba(255, 255, 255, 0.14);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+    .card {
+      width: 100%;
+      max-width: 390px;
+      background: var(--card-bg);
+      border-radius: 16px;
+      padding: 26px 20px;
+      text-align: center;
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.06);
+    }
+    .icon {
+      font-size: 38px;
+      line-height: 1;
+      margin-bottom: 12px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+      font-weight: 600;
+    }
+    p.desc {
+      margin: 0 0 18px;
+      font-size: 14px;
+      line-height: 1.5;
+      color: var(--hint);
+    }
+    .checks {
+      display: none;
+      flex-direction: column;
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .checks.visible {
+      display: flex;
+    }
+    .check-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+    .check-label {
+      width: 300px;
+      max-width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--hint);
+    }
+    .badge {
+      font-weight: 600;
+    }
+    .badge.done {
+      color: var(--ok);
+    }
+    .widget-wrap {
+      display: flex;
+      justify-content: center;
+      min-height: 65px;
+      width: 100%;
+    }
+    cap-widget {
+      --cap-widget-width: 300px;
+      --cap-background: var(--surface);
+      --cap-color: var(--text);
+      --cap-border-color: var(--border);
+      --cap-border-radius: 8px;
+      --cap-checkbox-background: var(--bg);
+      --cap-checkbox-border: 1px solid var(--border);
+      --cap-font: inherit;
+    }
+    .status {
+      font-size: 14px;
+      min-height: 20px;
+      margin-bottom: 14px;
+      color: var(--hint);
+    }
+    .status.ok { color: var(--ok); font-weight: 500; }
+    .status.err { color: var(--err); }
+    .btn {
+      display: none;
+      width: 100%;
+      border: 0;
+      border-radius: 10px;
+      padding: 12px 16px;
+      font-size: 15px;
+      font-weight: 600;
+      background: var(--btn);
+      color: var(--btn-text);
+      cursor: pointer;
+    }
+    .btn.visible { display: block; }
+    .btn:active { opacity: 0.88; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div id="icon" class="icon">🔐</div>
+    <h1 id="title">双重人机验证</h1>
+    <p id="desc" class="desc">请完成下方两项安全验证以继续发送消息。</p>
+    <div id="checks" class="checks">
+      <div class="check-box">
+        <div class="check-label">
+          <span id="label-ts">1. Cloudflare Turnstile</span>
+          <span id="badge-ts" class="badge">待完成</span>
+        </div>
+        <div id="turnstile-container" class="widget-wrap"></div>
+      </div>
+      <div class="check-box">
+        <div class="check-label">
+          <span id="label-cap">2. Cap.js 安全计算验证</span>
+          <span id="badge-cap" class="badge">待完成</span>
+        </div>
+        <div id="cap-container" class="widget-wrap"></div>
+      </div>
+    </div>
+    <div id="status" class="status"></div>
+    <button id="action-btn" class="btn" type="button">返回机器人</button>
+  </main>
+  <script>
+    (function () {
+      const SITE_KEY = "0x4AAAAAAGdyNpAz7vggtbk-";
+      const TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
+      const BOT_RE = /^[A-Za-z0-9_]{5,32}$/;
+
+      window.CAP_CUSTOM_WASM_URL = "/cap_wasm_bg.wasm";
+      window.CAP_SILENT = true;
+
+      const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+      if (tg) {
+        try {
+          tg.ready();
+          tg.expand();
+          if (tg.colorScheme === "dark") {
+            document.documentElement.setAttribute("data-theme", "dark");
+          }
+        } catch (_) {}
+      }
+
+      const langRaw = (
+        (tg && tg.initDataUnsafe && tg.initDataUnsafe.user && tg.initDataUnsafe.user.language_code) ||
+        navigator.language ||
+        "zh"
+      ).toLowerCase();
+      const isZh = langRaw.startsWith("zh");
+
+      const T = isZh
+        ? {
+            titlePending: "双重人机验证",
+            descPending: "请完成下方两项安全验证以继续发送消息。",
+            labelTs: "1. Cloudflare Turnstile",
+            labelCap: "2. Cap.js 安全计算验证",
+            badgePending: "待完成",
+            badgeDone: "已通过 ✓",
+            capInit: "点击进行安全验证",
+            capVerifying: "正在计算验证…",
+            capSolved: "Cap.js 已通过",
+            capError: "验证出错，请重试",
+            oneDone: "已完成 1 / 2，请完成另一项验证。",
+            checking: "正在检查验证状态…",
+            verifying: "正在提交双重校验，请稍候…",
+            titleOk: "验证成功",
+            descOk: "你已通过双重人机验证，可返回机器人继续对话。",
+            titleAlreadyOk: "已完成验证",
+            descAlreadyOk: "你已经完成人机验证，无需重复验证，可直接返回机器人对话。",
+            titleExpired: "验证已失效",
+            descExpired: "该验证链接已过期或无效，请返回机器人重新发送消息获取新链接。",
+            titleTgOnly: "请在 Telegram 内打开",
+            descTgOnly: "此验证页面仅支持在 Telegram 客户端内通过机器人按钮打开，不支持外部浏览器访问。",
+            errRateLimited: "当前网络验证过于频繁，请稍后再试。",
+            errInitData: "Telegram 身份校验未通过，请关闭窗口后从机器人重新点击验证按钮。",
+            errFailed: "校验未通过，请重新完成验证。",
+            errNetwork: "网络异常，请重试。",
+            btnReturn: "返回机器人完成确认",
+            btnClose: "关闭窗口",
+            btnRetry: "重新提交",
+          }
+        : {
+            titlePending: "Dual Verification",
+            descPending: "Please complete both security checks below to continue.",
+            labelTs: "1. Cloudflare Turnstile",
+            labelCap: "2. Cap.js Proof-of-Work",
+            badgePending: "Pending",
+            badgeDone: "Passed ✓",
+            capInit: "Verify I'm human",
+            capVerifying: "Verifying...",
+            capSolved: "Cap.js verified",
+            capError: "Error, try again",
+            oneDone: "1 / 2 completed. Please finish the other check.",
+            checking: "Checking verification status...",
+            verifying: "Submitting verification...",
+            titleOk: "Verified",
+            descOk: "Both checks passed. Return to the bot to continue.",
+            titleAlreadyOk: "Already Verified",
+            descAlreadyOk: "You have already completed verification. No need to verify again.",
+            titleExpired: "Verification Expired",
+            descExpired: "This verification link is invalid or expired. Send a message to the bot for a new one.",
+            titleTgOnly: "Open Inside Telegram",
+            descTgOnly: "This verification page can only be opened inside Telegram via the bot button.",
+            errRateLimited: "Too many verifications from this network. Please try again later.",
+            errInitData: "Telegram session check failed. Close this window and tap the bot button again.",
+            errFailed: "Verification failed. Please try again.",
+            errNetwork: "Network error. Please try again.",
+            btnReturn: "Return to Bot",
+            btnClose: "Close",
+            btnRetry: "Retry",
+          };
+
+      const iconEl = document.getElementById("icon");
+      const titleEl = document.getElementById("title");
+      const descEl = document.getElementById("desc");
+      const checksEl = document.getElementById("checks");
+      const labelTsEl = document.getElementById("label-ts");
+      const labelCapEl = document.getElementById("label-cap");
+      const badgeTsEl = document.getElementById("badge-ts");
+      const badgeCapEl = document.getElementById("badge-cap");
+      const capContainerEl = document.getElementById("cap-container");
+      const statusEl = document.getElementById("status");
+      const btnEl = document.getElementById("action-btn");
+
+      const params = new URLSearchParams(window.location.search);
+      const token = (params.get("t") || "").trim();
+      const botParam = (params.get("b") || "").trim();
+      const expParam = Number(params.get("e") || "0");
+
+      let widgetId = null;
+      let capWidgetEl = null;
+      let turnstileToken = "";
+      let capToken = "";
+      let submitting = false;
+      let completed = false;
+      let latestReturnUrl = BOT_RE.test(botParam) && TOKEN_RE.test(token)
+        ? "https://t.me/" + botParam + "?start=tg_" + token
+        : "";
+
+      function openReturn() {
+        if (latestReturnUrl) {
+          if (tg && typeof tg.openTelegramLink === "function") {
+            try {
+              tg.openTelegramLink(latestReturnUrl);
+              return;
+            } catch (_) {}
+          }
+          window.location.href = latestReturnUrl;
+          return;
+        }
+        if (tg && typeof tg.close === "function") {
+          tg.close();
+        }
+      }
+
+      function showCompleted(autoReturn, alreadyDone) {
+        completed = true;
+        iconEl.textContent = "✅";
+        titleEl.textContent = alreadyDone ? T.titleAlreadyOk : T.titleOk;
+        descEl.textContent = alreadyDone ? T.descAlreadyOk : T.descOk;
+        checksEl.classList.remove("visible");
+        checksEl.style.display = "none";
+        statusEl.textContent = "";
+        statusEl.className = "status ok";
+        if (alreadyDone) {
+          btnEl.textContent = T.btnClose;
+          btnEl.classList.add("visible");
+          btnEl.onclick = function () {
+            if (tg && typeof tg.close === "function") tg.close();
+          };
+          return;
+        }
+        btnEl.textContent = latestReturnUrl ? T.btnReturn : T.btnClose;
+        btnEl.classList.add("visible");
+        btnEl.onclick = openReturn;
+        if (autoReturn) {
+          setTimeout(openReturn, 700);
+        }
+      }
+
+      function showExpired() {
+        completed = true;
+        iconEl.textContent = "⏳";
+        titleEl.textContent = T.titleExpired;
+        descEl.textContent = T.descExpired;
+        checksEl.classList.remove("visible");
+        checksEl.style.display = "none";
+        statusEl.textContent = "";
+        btnEl.textContent = T.btnClose;
+        btnEl.classList.add("visible");
+        btnEl.onclick = function () {
+          if (tg && typeof tg.close === "function") tg.close();
+        };
+      }
+
+      function showTgOnly() {
+        completed = true;
+        iconEl.textContent = "🔒";
+        titleEl.textContent = T.titleTgOnly;
+        descEl.textContent = T.descTgOnly;
+        checksEl.classList.remove("visible");
+        checksEl.style.display = "none";
+        statusEl.textContent = "";
+        btnEl.classList.remove("visible");
+      }
+
+      function updateBadges() {
+        badgeTsEl.textContent = turnstileToken ? T.badgeDone : T.badgePending;
+        badgeTsEl.className = turnstileToken ? "badge done" : "badge";
+        badgeCapEl.textContent = capToken ? T.badgeDone : T.badgePending;
+        badgeCapEl.className = capToken ? "badge done" : "badge";
+      }
+
+      const tgInitData = tg && typeof tg.initData === "string" ? tg.initData.trim() : "";
+
+      if (!TOKEN_RE.test(token) || (expParam > 0 && Date.now() >= expParam + 86400000)) {
+        showExpired();
+        return;
+      }
+
+      if (!tgInitData) {
+        showTgOnly();
+        return;
+      }
+
+      titleEl.textContent = T.titlePending;
+      descEl.textContent = T.descPending;
+      labelTsEl.textContent = T.labelTs;
+      labelCapEl.textContent = T.labelCap;
+      updateBadges();
+
+      async function trySubmitBoth() {
+        if (completed || submitting) return;
+        updateBadges();
+
+        if (!turnstileToken || !capToken) {
+          if (turnstileToken || capToken) {
+            statusEl.textContent = T.oneDone;
+            statusEl.className = "status";
+          }
+          return;
+        }
+
+        submitting = true;
+        btnEl.classList.remove("visible");
+        statusEl.textContent = T.verifying;
+        statusEl.className = "status";
+
+        try {
+          const resp = await fetch("/api/verify/" + encodeURIComponent(token), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              turnstile_token: turnstileToken,
+              cap_token: capToken,
+              init_data: tgInitData,
+            }),
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (resp.ok && data.ok && data.completed) {
+            if (data.return_url) latestReturnUrl = data.return_url;
+            showCompleted(true);
+            return;
+          }
+          if (resp.status === 404 || resp.status === 410 || data.error === "expired") {
+            showExpired();
+            return;
+          }
+          if (resp.status === 429 || data.error === "rate_limited") {
+            statusEl.textContent = T.errRateLimited;
+            statusEl.className = "status err";
+            return;
+          }
+          if (
+            data.error === "missing_init_data" ||
+            data.error === "invalid_init_data" ||
+            data.error === "init_data_expired" ||
+            data.error === "user_mismatch"
+          ) {
+            statusEl.textContent = T.errInitData;
+            statusEl.className = "status err";
+            return;
+          }
+          statusEl.textContent = T.errFailed;
+          statusEl.className = "status err";
+          if (data.error === "cap_failed") {
+            capToken = "";
+            if (capWidgetEl && typeof capWidgetEl.reset === "function") capWidgetEl.reset();
+          } else {
+            turnstileToken = "";
+            if (window.turnstile && widgetId !== null) window.turnstile.reset(widgetId);
+          }
+          updateBadges();
+        } catch (_) {
+          statusEl.textContent = T.errNetwork;
+          statusEl.className = "status err";
+          btnEl.textContent = T.btnRetry;
+          btnEl.classList.add("visible");
+          btnEl.onclick = function () {
+            trySubmitBoth();
+          };
+        } finally {
+          submitting = false;
+        }
+      }
+
+      // Mount Turnstile
+      function mountTurnstile() {
+        if (!window.turnstile) {
+          setTimeout(mountTurnstile, 100);
+          return;
+        }
+        const theme = tg && tg.colorScheme === "dark" ? "dark" : "auto";
+        widgetId = window.turnstile.render("#turnstile-container", {
+          sitekey: SITE_KEY,
+          theme: theme,
+          callback: function (tsTok) {
+            turnstileToken = tsTok || "";
+            trySubmitBoth();
+          },
+          "error-callback": function () {
+            turnstileToken = "";
+            updateBadges();
+            statusEl.textContent = T.errFailed;
+            statusEl.className = "status err";
+          },
+          "expired-callback": function () {
+            turnstileToken = "";
+            updateBadges();
+            if (window.turnstile && widgetId !== null) {
+              window.turnstile.reset(widgetId);
+            }
+          },
+        });
+      }
+
+      function startWidgets() {
+        checksEl.classList.add("visible");
+        statusEl.textContent = "";
+        statusEl.className = "status";
+
+        const tsScript = document.createElement("script");
+        tsScript.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+        tsScript.async = true;
+        tsScript.defer = true;
+        tsScript.onload = mountTurnstile;
+        tsScript.onerror = function () {
+          statusEl.textContent = T.errNetwork;
+          statusEl.className = "status err";
+        };
+        document.head.appendChild(tsScript);
+
+        const capScript = document.createElement("script");
+        capScript.src = "/cap.min.js";
+        capScript.async = true;
+        capScript.onload = mountCapWidget;
+        capScript.onerror = function () {
+          statusEl.textContent = T.errNetwork;
+          statusEl.className = "status err";
+        };
+        document.head.appendChild(capScript);
+      }
+
+      // Mount Cap.js Widget (self-hosted JS + WASM)
+      function mountCapWidget() {
+        const el = document.createElement("cap-widget");
+        el.setAttribute("data-cap-api-endpoint", "/api/cap/" + encodeURIComponent(token) + "/");
+        el.setAttribute("data-cap-i18n-initial-state", T.capInit);
+        el.setAttribute("data-cap-i18n-verifying-label", T.capVerifying);
+        el.setAttribute("data-cap-i18n-solved-label", T.capSolved);
+        el.setAttribute("data-cap-i18n-error-label", T.capError);
+        el.addEventListener("solve", function (e) {
+          capToken = (e && e.detail && e.detail.token) || "";
+          trySubmitBoth();
+        });
+        el.addEventListener("reset", function () {
+          capToken = "";
+          updateBadges();
+        });
+        el.addEventListener("error", function () {
+          capToken = "";
+          updateBadges();
+          statusEl.textContent = T.errFailed;
+          statusEl.className = "status err";
+        });
+        capContainerEl.appendChild(el);
+        capWidgetEl = el;
+      }
+
+      async function init() {
+        statusEl.textContent = T.checking;
+        statusEl.className = "status";
+        try {
+          const resp = await fetch("/api/v1/verification-status/" + encodeURIComponent(token), {
+            cache: "no-store",
+          });
+          if (resp.status === 404) {
+            showExpired();
+            return;
+          }
+          const data = await resp.json().catch(function () { return {}; });
+          if (data.completed === true) {
+            showCompleted(false, true);
+            return;
+          }
+          if (data.expired === true || (expParam > 0 && Date.now() >= expParam)) {
+            showExpired();
+            return;
+          }
+          startWidgets();
+        } catch (_) {
+          if (expParam > 0 && Date.now() >= expParam) {
+            showExpired();
+            return;
+          }
+          startWidgets();
+        }
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

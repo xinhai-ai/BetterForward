@@ -6,3 +6,6 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+tguard-worker/node_modules/
+tguard-worker/.wrangler/
+tguard-worker/.dev.vars
