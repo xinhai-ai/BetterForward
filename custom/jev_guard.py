@@ -272,6 +272,7 @@ class RollingWindowJevGuard:
         model: Optional[str] = None,
         latency_ms: Optional[float] = None,
         detail: Optional[str] = None,
+        extra: Optional[dict[str, Any]] = None,
     ):
         if not self.audit_log_path:
             return
@@ -318,6 +319,10 @@ class RollingWindowJevGuard:
                 entry["latency_ms"] = round(float(latency_ms), 1)
             if detail:
                 entry["detail"] = str(detail)[:200]
+            if extra:
+                for k, v in extra.items():
+                    if v is not None and k not in entry:
+                        entry[k] = v
 
             parent = os.path.dirname(self.audit_log_path)
             if parent:
@@ -328,6 +333,20 @@ class RollingWindowJevGuard:
                     f.write(line)
         except Exception as e:
             self.logger.error(f"[JevGuard] 写入审计日志失败: {e}")
+
+    def record_tguard_event(self, event: str, user_id: int, **kwargs):
+        """Record Bot-side TGuard verification lifecycle events into audit.jsonl."""
+        extra: dict[str, Any] = {}
+        for key in ("token", "timeout_sec", "elapsed_sec", "trigger"):
+            if kwargs.get(key) is not None:
+                extra[key] = kwargs[key]
+        self._record_audit(
+            event,
+            user_id,
+            verified=(event == "tguard_verified"),
+            detail=kwargs.get("detail"),
+            extra=extra or None,
+        )
 
     def _is_trusted_user(self, cursor: Any, user_id: int) -> bool:
         """A user is trusted once they have a topic with at least one admin reply."""
@@ -378,10 +397,21 @@ class RollingWindowJevGuard:
         if not self.handler._check_captcha(message, cursor, db):
             elapsed = (time.time() - start_time) * 1000.0
             preview = self._message_preview(message) or "None"
+            active_token = None
+            cache = getattr(self.handler, "cache", None)
+            if cache is not None:
+                active_token = cache.get(f"tguard_token_{user_id}")
             self.logger.info(
                 f"[JevGuard] 用户 {user_id} 消息被验证码拦截 (类型: {message.content_type}, 内容: {preview[:80]}, {elapsed:.2f}ms)"
             )
-            self._record_audit("blocked_captcha", user_id, message=message, verified=False, latency_ms=elapsed)
+            self._record_audit(
+                "blocked_captcha",
+                user_id,
+                message=message,
+                verified=False,
+                latency_ms=elapsed,
+                extra={"token": active_token} if active_token else None,
+            )
             return
 
         denied_permissions = self.handler._get_denied_permissions(message)

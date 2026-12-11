@@ -255,6 +255,15 @@ class CaptchaManager:
         self._buffer_lock = threading.RLock()
         self._buffer = OrderedDict()
         self.on_verified = None
+        self.on_tguard_event = None
+
+    def emit_tguard_event(self, event: str, user_id: int, **kwargs):
+        cb = getattr(self, "on_tguard_event", None)
+        if callable(cb):
+            try:
+                cb(event, user_id, **kwargs)
+            except Exception as e:
+                logger.error(f"Error in on_tguard_event callback: {e}")
 
     def user_lock(self, user_id):
         return self._locks[user_id % len(self._locks)]
@@ -346,12 +355,20 @@ class CaptchaManager:
             if not missing_keyboard and pending.get("type") == "tguard":
                 created_at = pending.get("created_at")
                 elapsed = max(0.0, now - created_at) if created_at is not None else None
+                expired_token = self.cache.get(f"tguard_token_{user_id}")
                 if elapsed is not None:
                     logger.warning(
                         f"TGuard verification timed out for user {user_id} ({elapsed:.1f}s)"
                     )
                 else:
                     logger.warning(f"TGuard verification timed out for user {user_id}")
+                self.emit_tguard_event(
+                    "tguard_timeout",
+                    user_id,
+                    token=expired_token,
+                    elapsed_sec=round(elapsed, 2) if elapsed is not None else None,
+                    detail="pending_expired",
+                )
             self.clear_pending(user_id)
             return None
         return pending
@@ -566,6 +583,12 @@ class CaptchaManager:
                 self.cache.set(f"tguard_token_{user_id}", token, ttl)
                 # Recognize recently expired or already consumed return links without retaining their tokens.
                 self.cache.set(self._tguard_return_key(user_id, token), True, 86400)
+                self.emit_tguard_event(
+                    "tguard_created",
+                    user_id,
+                    token=token,
+                    timeout_sec=ttl,
+                )
                 return None
         except httpx.HTTPStatusError as e:
             error_msg = _("TGuard API error: {}").format(e)
@@ -630,12 +653,27 @@ class CaptchaManager:
 
                 if response.status_code == 200:
                     data = response.json()
+                    created_at = pending.get("created_at") if pending else None
+                    elapsed_sec = round(max(0.0, time.time() - created_at), 2) if created_at is not None else None
                     if data.get("expired"):
+                        self.emit_tguard_event(
+                            "tguard_server_expired",
+                            user_id,
+                            token=token,
+                            elapsed_sec=elapsed_sec,
+                        )
                         self.clear_pending(user_id)
                         return False
                     if data.get("completed") is True:
                         if pending and pending.get("expires_at", float("inf")) <= time.time():
                             logger.warning(f"TGuard verification timed out for user {user_id}")
+                            self.emit_tguard_event(
+                                "tguard_timeout",
+                                user_id,
+                                token=token,
+                                elapsed_sec=elapsed_sec,
+                                detail="completed_after_deadline",
+                            )
                             self.clear_pending(user_id)
                             return False
                         if db is not None:
@@ -644,9 +682,16 @@ class CaptchaManager:
                             with get_db_connection(self.db_path) as fallback_db:
                                 self.set_user_verified(user_id, fallback_db)
                         logger.info(_("User {} completed TGuard verification").format(user_id))
+                        self.emit_tguard_event(
+                            "tguard_verified",
+                            user_id,
+                            token=token,
+                            elapsed_sec=elapsed_sec,
+                        )
                         return True
                 elif response.status_code == 404:
                     logger.warning(_("TGuard verification token expired for user {}").format(user_id))
+                    self.emit_tguard_event("tguard_server_expired", user_id, token=token)
                     self.clear_pending(user_id)
                     return False
         except Exception as e:

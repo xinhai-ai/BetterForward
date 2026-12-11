@@ -424,3 +424,97 @@ test("enforces D1 IP rate limit after max completions in window", async () => {
   assert.equal(third.status, 429);
   assert.equal(third.body.error, "rate_limited");
 });
+
+test("records full verification funnel traces invisibly and serves admin traces only with API key", async () => {
+  const mockFetch = async () =>
+    new Response(
+      JSON.stringify({ success: true, hostname: "tg-verify-gate.example.workers.dev" }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  const worker = createHandler(mockFetch);
+  const env = createEnv({
+    ASSETS: {
+      async fetch() {
+        return new Response("<html>verify</html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      },
+    },
+  });
+
+  // 1. Create token
+  const { token } = await (
+    await worker.fetch(
+      new Request("https://tg-verify-gate.example.workers.dev/api/verification/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-API-Key": env.API_KEY },
+        body: JSON.stringify({ user_id: 555666, bot_username: "my_dm_bot" }),
+      }),
+      env
+    )
+  ).json();
+
+  // 2. Simulate visiting /verify from external headless browser
+  const pageReq = new Request(`https://tg-verify-gate.example.workers.dev/verify?t=${token}`, {
+    method: "GET",
+    headers: {
+      "CF-Connecting-IP": "198.51.100.22",
+      "User-Agent": "HeadlessChrome/130.0",
+      "Accept-Language": "en-US,en;q=0.9",
+    },
+  });
+  const pageResp = await worker.fetch(pageReq, env);
+  assert.equal(pageResp.status, 200);
+  assert.equal(await pageResp.text(), "<html>verify</html>");
+
+  // 3. Simulate client_env report via POST /api/v1/verification-status/:token (non-MiniApp)
+  const envResp = await worker.fetch(
+    new Request(`https://tg-verify-gate.example.workers.dev/api/v1/verification-status/${token}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "CF-Connecting-IP": "198.51.100.22",
+        "User-Agent": "HeadlessChrome/130.0",
+      },
+      body: JSON.stringify({
+        stage: "load",
+        has_tg_obj: true,
+        is_tg_miniapp: false,
+        tg_platform: "unknown",
+        webdriver: true,
+        timezone: "UTC",
+        screen: "800x600",
+      }),
+    }),
+    env
+  );
+  assert.equal(envResp.status, 200);
+  assert.deepEqual(await envResp.json(), { completed: false, expired: false });
+
+  // 4. Unauthenticated /api/admin/traces must return 404 (stealth)
+  const unauth = await worker.fetch(
+    new Request("https://tg-verify-gate.example.workers.dev/api/admin/traces"),
+    env
+  );
+  assert.equal(unauth.status, 404);
+
+  // 5. Authenticated /api/admin/traces returns complete ordered trace
+  const tracesResp = await worker.fetch(
+    new Request(`https://tg-verify-gate.example.workers.dev/api/admin/traces?token=${token}`, {
+      headers: { "X-API-Key": env.API_KEY },
+    }),
+    env
+  );
+  assert.equal(tracesResp.status, 200);
+  const traces = await tracesResp.json();
+  assert.deepEqual(
+    traces.events.map((e) => e.stage),
+    ["created", "page_visit", "client_env"]
+  );
+  assert.equal(traces.events[1].ip, "198.51.100.22");
+  assert.equal(traces.events[1].ua, "HeadlessChrome/130.0");
+  assert.equal(traces.events[2].is_tg_miniapp, false);
+  assert.equal(traces.events[2].meta.webdriver, true);
+  assert.equal(traces.events[2].user_id, 555666);
+});

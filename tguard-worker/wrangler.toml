@@ -5,16 +5,21 @@ workers_dev = true
 
 [assets]
 directory = "./public"
+binding = "ASSETS"
 not_found_handling = "404-page"
 run_worker_first = [
+  "/verify",
+  "/verify.html",
   "/api/verification/create",
   "/api/verify/*",
   "/api/v1/verification-status/*",
   "/api/cap/*",
+  "/api/admin/*",
 ]
 
 [vars]
 TOKEN_TTL_SECONDS = "60"
+BOT_TIMEOUT_SECONDS = "30"
 CAP_CHALLENGE_COUNT = "50"
 CAP_CHALLENGE_DIFFICULTY = "4"
 INIT_DATA_MAX_AGE_SECONDS = "180"

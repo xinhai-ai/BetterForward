@@ -160,9 +160,13 @@ class CommandHandler:
                 self.bot.send_message(message.chat.id, default_message)
 
     def confirm_tguard(self, user_id, token=None, message_id=None):
+        trigger = "return_link" if token is not None else "check_button"
         with self.captcha_manager.user_lock(user_id):
             with sqlite3.connect(self.db_path) as db:
                 if is_user_blocked(db, user_id):
+                    self.captcha_manager.emit_tguard_event(
+                        "tguard_confirm", user_id, token=token, trigger=trigger, detail="banned"
+                    )
                     notice = blocked_user_notice(self.cache)
                     if notice is not None:
                         self.bot.send_message(user_id, notice)
@@ -174,10 +178,25 @@ class CommandHandler:
                 if not expected or (token is not None and token != expected) or (
                     message_id is not None and (not pending or pending.get("message_id") != message_id)
                 ):
+                    reason = (
+                        "expired"
+                        if not expected
+                        else ("wrong_token" if token is not None and token != expected else "stale_button")
+                    )
+                    self.captcha_manager.emit_tguard_event(
+                        "tguard_confirm", user_id, token=token or expected, trigger=trigger, detail=reason
+                    )
                     self.bot.send_message(user_id, _("This verification has expired. Send a message to request a new challenge."))
                     return
                 if not self.captcha_manager.check_tguard_verification_status(user_id, db):
+                    self.captcha_manager.emit_tguard_event(
+                        "tguard_confirm", user_id, token=expected, trigger=trigger, detail="pending"
+                    )
                     self.bot.send_message(user_id, _("Verification is pending or expired. Complete it and try again shortly."))
+                else:
+                    self.captcha_manager.emit_tguard_event(
+                        "tguard_confirm", user_id, token=expected, trigger=trigger, detail="verified"
+                    )
 
     def ban_user(self, message: Message):
         """Ban a user from sending messages."""

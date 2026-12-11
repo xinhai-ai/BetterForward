@@ -17,6 +17,9 @@ import sqlite3
 import subprocess
 import sys
 from typing import Any, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
 
 CST = timezone(timedelta(hours=8))
 DEFAULT_DB = "/home/betterforward/data/storage.db"
@@ -32,7 +35,22 @@ ACTION_LABELS = {
     "jev_ham": "Jev放行",
     "jev_error_pass": "Jev异常放行",
     "tguard_passed": "通过TGuard验证",
+    "tguard_created": "下发TGuard验证",
+    "tguard_timeout": "TGuard超时失败",
+    "tguard_server_expired": "TGuard服务端过期",
+    "tguard_confirm": "TGuard确认尝试",
+    "tguard_verified": "通过TGuard验证",
     "forwarded": "正常转发",
+}
+
+TGUARD_BOT_ACTIONS = {
+    "tguard_created",
+    "tguard_timeout",
+    "tguard_server_expired",
+    "tguard_confirm",
+    "tguard_verified",
+    "tguard_passed",
+    "blocked_captcha",
 }
 
 BLOCKED_ACTIONS = {
@@ -520,6 +538,291 @@ def print_single_user(uid: int, db: dict[str, Any], events: list[dict[str, Any]]
     print_events_table(user_events, db, limit=limit)
 
 
+def fetch_worker_traces(
+    db: dict[str, Any],
+    *,
+    hours: float = 72.0,
+    user_id: Optional[int] = None,
+    token: Optional[str] = None,
+    limit: int = 500,
+) -> tuple[list[dict[str, Any]], Optional[str]]:
+    api_url = (db.get("settings", {}).get("tguard_api_url") or "").strip().rstrip("/")
+    api_key = (db.get("settings", {}).get("tguard_api_key") or "").strip()
+    if not api_url or not api_key:
+        return [], "未配置 tguard_api_url 或 tguard_api_key"
+
+    params: dict[str, str] = {
+        "hours": str(max(1, min(720, int(hours)))),
+        "limit": str(max(1, min(1000, int(limit)))),
+    }
+    if user_id is not None:
+        params["user_id"] = str(user_id)
+    if token:
+        params["token"] = token.strip()
+
+    req = urllib.request.Request(
+        f"{api_url}/api/admin/traces?{urllib.parse.urlencode(params)}",
+        headers={
+            "X-API-Key": api_key,
+            "Accept": "application/json",
+            "User-Agent": "BetterForward-Audit/1.0",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return list(data.get("events") or []), None
+    except urllib.error.HTTPError as e:
+        return [], f"Worker 查询失败: HTTP {e.code}"
+    except Exception as e:
+        return [], f"Worker 查询失败: {e}"
+
+
+def build_trace_sessions(
+    worker_events: list[dict[str, Any]],
+    bot_events: list[dict[str, Any]],
+    *,
+    target_uid: Optional[int] = None,
+    target_token: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    sessions: dict[str, dict[str, Any]] = {}
+
+    def ensure_session(tok: str) -> dict[str, Any]:
+        if tok not in sessions:
+            sessions[tok] = {
+                "token": tok,
+                "user_id": None,
+                "created_ts": None,
+                "events": [],
+                "page_visited": False,
+                "is_tg_miniapp": None,
+                "tg_platform": None,
+                "tg_version": None,
+                "webdriver": None,
+                "ips": [],
+                "uas": [],
+                "countries": [],
+                "asns": [],
+                "timed_out": False,
+                "passed": False,
+                "outcomes": [],
+                "first_message": None,
+                "username": None,
+                "language": None,
+            }
+        return sessions[tok]
+
+    for ev in worker_events:
+        tok = ev.get("token")
+        if not tok:
+            continue
+        if target_token and tok != target_token:
+            continue
+        if target_uid is not None and ev.get("user_id") is not None and int(ev["user_id"]) != target_uid:
+            continue
+        s = ensure_session(tok)
+        ts_sec = float(ev.get("ts", 0)) / 1000.0
+        if ev.get("user_id") is not None and s["user_id"] is None:
+            s["user_id"] = int(ev["user_id"])
+        if ev.get("stage") == "created":
+            s["created_ts"] = ts_sec
+        elif s["created_ts"] is None or ts_sec < s["created_ts"]:
+            s["created_ts"] = ts_sec
+
+        if ev.get("stage") in ("page_visit", "client_env"):
+            s["page_visited"] = True
+        if ev.get("is_tg_miniapp") is not None:
+            s["is_tg_miniapp"] = bool(ev["is_tg_miniapp"])
+        if ev.get("tg_platform") and not s["tg_platform"]:
+            s["tg_platform"] = ev["tg_platform"]
+        if ev.get("tg_version") and not s["tg_version"]:
+            s["tg_version"] = ev["tg_version"]
+        meta = ev.get("meta") or {}
+        if isinstance(meta, dict) and meta.get("webdriver") is not None:
+            s["webdriver"] = bool(meta["webdriver"])
+        if ev.get("stage") not in ("created", "status_poll"):
+            if ev.get("ip") and ev["ip"] not in s["ips"]:
+                s["ips"].append(ev["ip"])
+            if ev.get("ua") and ev["ua"] not in s["uas"]:
+                s["uas"].append(ev["ua"])
+            if ev.get("country") and ev["country"] not in s["countries"]:
+                s["countries"].append(ev["country"])
+            if ev.get("asn"):
+                asn_str = f"AS{ev['asn']}" + (f" {ev['as_org']}" if ev.get("as_org") else "")
+                if asn_str not in s["asns"]:
+                    s["asns"].append(asn_str)
+        if ev.get("is_timed_out") is True and ev.get("stage") != "created":
+            s["timed_out"] = True
+        if ev.get("stage") == "verify_submit" and ev.get("outcome") == "passed":
+            s["passed"] = True
+        if ev.get("stage") in ("verify_submit", "cap_challenge", "cap_redeem") and ev.get("outcome"):
+            s["outcomes"].append(f"{ev['stage']}:{ev['outcome']}")
+
+        s["events"].append({
+            "source": "worker",
+            "ts": ts_sec,
+            "stage": ev.get("stage"),
+            "outcome": ev.get("outcome"),
+            "elapsed_ms": ev.get("elapsed_ms"),
+            "ip": ev.get("ip"),
+            "country": ev.get("country"),
+            "asn": ev.get("asn"),
+            "as_org": ev.get("as_org"),
+            "ua": ev.get("ua"),
+            "sec_ch_ua": ev.get("sec_ch_ua"),
+            "accept_lang": ev.get("accept_lang"),
+            "is_tg_miniapp": ev.get("is_tg_miniapp"),
+            "tg_platform": ev.get("tg_platform"),
+            "tg_version": ev.get("tg_version"),
+            "init_data_valid": ev.get("init_data_valid"),
+            "is_timed_out": ev.get("is_timed_out"),
+            "meta": meta,
+        })
+
+    for ev in bot_events:
+        tok = ev.get("token")
+        if not tok:
+            continue
+        if target_token and tok != target_token:
+            continue
+        uid = int(ev.get("user_id", 0))
+        if target_uid is not None and uid != target_uid:
+            continue
+        s = ensure_session(tok)
+        ts_sec = float(ev.get("ts", 0))
+        if s["user_id"] is None and uid:
+            s["user_id"] = uid
+        if s["created_ts"] is None or (ev.get("action") == "tguard_created" and ts_sec < s["created_ts"]):
+            s["created_ts"] = ts_sec
+        if ev.get("username") and not s["username"]:
+            s["username"] = ev["username"]
+        if ev.get("language") and not s["language"]:
+            s["language"] = ev["language"]
+        if ev.get("action") == "blocked_captcha" and ev.get("preview") and not s["first_message"]:
+            s["first_message"] = ev["preview"]
+        if ev.get("action") == "tguard_timeout":
+            s["timed_out"] = True
+        if ev.get("action") == "tguard_verified":
+            s["passed"] = True
+
+        s["events"].append({
+            "source": "bot",
+            "ts": ts_sec,
+            "stage": ev.get("action"),
+            "outcome": ev.get("detail") or ev.get("trigger"),
+            "elapsed_sec": ev.get("elapsed_sec"),
+            "trigger": ev.get("trigger"),
+            "preview": ev.get("preview"),
+            "content_type": ev.get("content_type"),
+        })
+
+    ordered = sorted(sessions.values(), key=lambda x: x["created_ts"] or 0.0)
+    for s in ordered:
+        s["events"].sort(key=lambda e: e["ts"])
+    return ordered
+
+
+def print_trace_sessions(
+    sessions: list[dict[str, Any]],
+    db: dict[str, Any],
+    *,
+    limit: int = 20,
+    worker_err: Optional[str] = None,
+):
+    print("=" * 86)
+    print(" BetterForward × TGuard 验证全链路追踪（研究模式）")
+    print("=" * 86)
+    if worker_err:
+        print(f" ⚠️  {worker_err}（仅显示本地 Bot 侧事件）")
+    if not sessions:
+        print(" 暂无验证链路记录（新验证触发后会自动采集全链路 IP/UA/MiniApp/超时信息）。")
+        return
+
+    shown = sessions[-limit:] if limit > 0 else sessions
+    print(f" 共 {len(sessions)} 次验证会话，显示最近 {len(shown)} 次（北京时间，按时间升序）：\n")
+
+    for s in shown:
+        uid = s["user_id"]
+        u = get_user_summary(db, uid) if uid else None
+        uname = s["username"] or (u["username"] if u else None)
+        lang = s["language"] or (u["language"] if u else None) or "-"
+        user_disp = f"{uid}" + (f" (@{uname})" if uname else "") if uid else "未知"
+
+        if s["passed"]:
+            verdict = "✅ 验证通过"
+        elif s["timed_out"]:
+            verdict = "⏱️ 超时失败"
+        elif not s["page_visited"]:
+            verdict = "🚫 未打开验证页"
+        elif s["is_tg_miniapp"] is False:
+            verdict = "🔒 外部浏览器被拒"
+        else:
+            verdict = "❌ 未完成"
+
+        miniapp_str = (
+            "是" if s["is_tg_miniapp"] is True
+            else ("否(外部浏览器)" if s["is_tg_miniapp"] is False else "未知")
+        )
+        if s["tg_platform"]:
+            miniapp_str += f" ({s['tg_platform']}" + (f" v{s['tg_version']}" if s["tg_version"] else "") + ")"
+        if s["webdriver"] is True:
+            miniapp_str += " [⚠️webdriver=true]"
+
+        ip_str = ", ".join(s["ips"]) if s["ips"] else "-"
+        net_extra = []
+        if s["countries"]:
+            net_extra.append("/".join(s["countries"]))
+        if s["asns"]:
+            net_extra.append("; ".join(s["asns"]))
+        if net_extra:
+            ip_str += f" ({', '.join(net_extra)})"
+
+        ua_str = s["uas"][0] if s["uas"] else "-"
+        timeout_str = "是" if s["timed_out"] else "否"
+
+        print("-" * 86)
+        print(f"[{fmt_ts(s['created_ts'])}] 用户={user_disp} | 语言={lang} | Token={s['token'][:12]}… | 结果={verdict}")
+        if s["first_message"]:
+            print(f"   触发消息 : {s['first_message'][:120]}")
+        print(f"   页面访问 : {'已打开' if s['page_visited'] else '未打开'} | TG MiniApp: {miniapp_str} | 是否超时: {timeout_str}")
+        print(f"   访问 IP  : {ip_str}")
+        print(f"   访问 UA  : {ua_str[:140]}")
+        print("   链路明细 :")
+        base_ts = s["created_ts"] or (s["events"][0]["ts"] if s["events"] else 0.0)
+        for ev in s["events"]:
+            rel = max(0.0, ev["ts"] - base_ts)
+            src = "Worker" if ev["source"] == "worker" else "Bot"
+            stage = ev["stage"]
+            parts = []
+            if ev.get("outcome"):
+                parts.append(f"结果={ev['outcome']}")
+            if ev.get("trigger") and ev.get("trigger") != ev.get("outcome"):
+                parts.append(f"方式={ev['trigger']}")
+            if ev.get("ip") and stage not in ("created", "status_poll"):
+                parts.append(f"IP={ev['ip']}")
+            if ev.get("is_tg_miniapp") is not None:
+                parts.append(f"MiniApp={'是' if ev['is_tg_miniapp'] else '否'}")
+            if ev.get("init_data_valid") is not None:
+                parts.append(f"initData={'合法' if ev['init_data_valid'] else '失败'}")
+            if ev.get("is_timed_out") is True:
+                parts.append("超时=是")
+            meta = ev.get("meta") or {}
+            if isinstance(meta, dict):
+                if meta.get("webdriver") is True:
+                    parts.append("webdriver=true")
+                if meta.get("screen"):
+                    parts.append(f"screen={meta['screen']}")
+                if meta.get("timezone"):
+                    parts.append(f"tz={meta['timezone']}")
+                if meta.get("turnstile_codes"):
+                    parts.append(f"ts_err={meta['turnstile_codes']}")
+            if ev.get("preview"):
+                parts.append(f"内容={ev['preview'][:60]}")
+            detail_s = " | ".join(parts) if parts else "-"
+            print(f"      +{rel:5.1f}s [{src:<6}] {stage:<20} {detail_s}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="查询 BetterForward 最近消息、被拦截记录、验证码状态、Jev 语义判定结果等"
@@ -542,6 +845,8 @@ def main():
     )
     parser.add_argument("--user", type=int, default=None, help="查看指定用户 ID 的完整验证状态与最近消息")
     parser.add_argument("--users", action="store_true", help="查看所有用户是否通过验证、话题、封禁状态总览")
+    parser.add_argument("--trace", action="store_true", help="查看 TGuard 验证全链路追踪（IP/UA/MiniApp/超时/Worker+Bot 合并时间线）")
+    parser.add_argument("--token", default=None, help="配合 --trace 按指定 TGuard token 过滤")
     parser.add_argument("--json", action="store_true", help="以 JSON 格式输出")
     parser.add_argument("--db", default=DEFAULT_DB, help=argparse.SUPPRESS)
     parser.add_argument("--audit", default=DEFAULT_AUDIT, help=argparse.SUPPRESS)
@@ -554,6 +859,33 @@ def main():
     audit_events = load_audit_jsonl(args.audit)
     docker_events = load_docker_logs(args.container)
     events = merge_events(audit_events, docker_events)
+
+    if args.trace:
+        trace_hours = args.hours if args.hours is not None else ((args.days * 24.0) if args.days is not None else 72.0)
+        worker_events, worker_err = fetch_worker_traces(
+            db,
+            hours=trace_hours,
+            user_id=target_uid,
+            token=args.token,
+            limit=max(200, args.limit * 10 if args.limit > 0 else 1000),
+        )
+        cutoff_trace = datetime.now(tz=timezone.utc).timestamp() - trace_hours * 3600
+        bot_trace_events = [
+            ev for ev in events
+            if float(ev.get("ts", 0)) >= cutoff_trace and ev.get("action") in TGUARD_BOT_ACTIONS
+        ]
+        sessions = build_trace_sessions(
+            worker_events,
+            bot_trace_events,
+            target_uid=target_uid,
+            target_token=args.token,
+        )
+        if args.json:
+            shown_s = sessions[-args.limit:] if args.limit > 0 else sessions
+            print(json.dumps({"worker_error": worker_err, "sessions": shown_s}, ensure_ascii=False, indent=2))
+            return
+        print_trace_sessions(sessions, db, limit=args.limit, worker_err=worker_err)
+        return
 
     now = datetime.now(tz=timezone.utc).timestamp()
     cutoff = None

@@ -39,6 +39,9 @@ def attach_jev_guard(bot: TGBot):
 
     handler._handle_user_message = guard.intercept_user_message
     handler._jev_guard = guard
+    captcha_mgr = getattr(handler, "captcha_manager", None)
+    if captcha_mgr is not None and hasattr(captcha_mgr, "on_tguard_event"):
+        captcha_mgr.on_tguard_event = guard.record_tguard_event
 
     original_stop = bot.stop
 

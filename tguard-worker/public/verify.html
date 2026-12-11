@@ -356,12 +356,50 @@
 
       const tgInitData = tg && typeof tg.initData === "string" ? tg.initData.trim() : "";
 
+      function collectEnvPayload(stageName) {
+        let tz = null;
+        try {
+          tz = Intl.DateTimeFormat().resolvedOptions().timeZone || null;
+        } catch (_) {}
+        const initUser = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user : null;
+        return {
+          stage: stageName || "load",
+          has_tg_obj: Boolean(tg),
+          is_tg_miniapp: Boolean(tgInitData),
+          tg_platform: tg && typeof tg.platform === "string" ? tg.platform : null,
+          tg_version: tg && typeof tg.version === "string" ? tg.version : null,
+          init_data_len: tgInitData.length,
+          init_user_id: initUser && initUser.id ? initUser.id : null,
+          webdriver: Boolean(navigator.webdriver),
+          timezone: tz,
+          screen: window.screen ? window.screen.width + "x" + window.screen.height : null,
+          dpr: typeof window.devicePixelRatio === "number" ? window.devicePixelRatio : null,
+          languages: Array.isArray(navigator.languages) ? navigator.languages.slice(0, 6) : null,
+          hw: typeof navigator.hardwareConcurrency === "number" ? navigator.hardwareConcurrency : null,
+          touch: typeof navigator.maxTouchPoints === "number" ? navigator.maxTouchPoints : null,
+          plugins: navigator.plugins ? navigator.plugins.length : null,
+        };
+      }
+
+      function postStatus(stageName) {
+        if (!TOKEN_RE.test(token)) return Promise.resolve(null);
+        return fetch("/api/v1/verification-status/" + encodeURIComponent(token), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          keepalive: true,
+          body: JSON.stringify(collectEnvPayload(stageName)),
+        });
+      }
+
       if (!TOKEN_RE.test(token) || (expParam > 0 && Date.now() >= expParam + 86400000)) {
         showExpired();
         return;
       }
 
       if (!tgInitData) {
+        // Silently report external-browser attempt via the normal status endpoint.
+        postStatus("load").catch(function () {});
         showTgOnly();
         return;
       }
@@ -459,6 +497,9 @@
           theme: theme,
           callback: function (tsTok) {
             turnstileToken = tsTok || "";
+            if (turnstileToken && !capToken) {
+              postStatus("turnstile_ok").catch(function () {});
+            }
             trySubmitBoth();
           },
           "error-callback": function () {
@@ -514,6 +555,9 @@
         el.setAttribute("data-cap-i18n-error-label", T.capError);
         el.addEventListener("solve", function (e) {
           capToken = (e && e.detail && e.detail.token) || "";
+          if (capToken && !turnstileToken) {
+            postStatus("cap_ok").catch(function () {});
+          }
           trySubmitBoth();
         });
         el.addEventListener("reset", function () {
@@ -534,10 +578,8 @@
         statusEl.textContent = T.checking;
         statusEl.className = "status";
         try {
-          const resp = await fetch("/api/v1/verification-status/" + encodeURIComponent(token), {
-            cache: "no-store",
-          });
-          if (resp.status === 404) {
+          const resp = await postStatus("load");
+          if (!resp || resp.status === 404) {
             showExpired();
             return;
           }
